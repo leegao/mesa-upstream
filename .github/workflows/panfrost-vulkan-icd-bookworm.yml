@@ -1,0 +1,220 @@
+name: Debian Bookworm Panfrost Vulkan ICD Build
+
+# Build libvulkan_panfrost.so (x86-64) inside a Debian 12 (bookworm) container,
+# matching the airgapped bookworm sandbox. Bookworm ships LLVM 14 and rustc 1.63,
+# while Mesa's CLC path requires LLVM >= 15 + SPIRV-Tools >= 2024.1 and Mesa's
+# Rust/Kraid backend requires rustc >= 1.85 and bindgen == 0.71.1.
+#
+# 2x2 Matrix:
+#   * platform : headless (-Dplatforms=) | headed (-Dplatforms=x11,wayland; DRM display enabled)
+#   * compiler : stable (-Dpanfrost-rust=false) | kraid (-Dpanfrost-rust=true)
+
+on:
+  push:
+    paths:
+      - 'src/panfrost/**'
+      - 'src/compiler/**'
+      - 'src/vulkan/**'
+      - '.github/workflows/panfrost-vulkan-icd-bookworm.yml'
+  pull_request:
+    paths:
+      - 'src/panfrost/**'
+      - 'src/compiler/**'
+      - 'src/vulkan/**'
+      - '.github/workflows/panfrost-vulkan-icd-bookworm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RUSTC_BINDGEN_URL: https://github.com/leegao/mesa-upstream/releases/download/bookworm-bundle-20261127-fb37da3-1795758566/rustc-bindgen.tar.xz
+
+jobs:
+  build:
+    name: Build libvulkan_panfrost.so (${{ matrix.wsi }}, ${{ matrix.compiler }}, debian:bookworm)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        wsi:
+          - name: headless
+            platforms: ""
+            is_headed: false
+          - name: headed
+            platforms: "x11,wayland"
+            is_headed: true
+        compiler:
+          - name: stable
+            panfrost_rust: false
+          - name: kraid
+            panfrost_rust: true
+    steps:
+      - name: Install base tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg git
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (LLVM 15)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config bison flex libdrm-dev libelf-dev \
+            zlib1g-dev libexpat1-dev python3 python3-pip python3-venv \
+            spirv-headers glslang-tools xz-utils
+          # bookworm only ships LLVM 14; the CLC path needs LLVM >= 15.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-15 main" \
+            > /etc/apt/sources.list.d/llvm-15.list
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            llvm-15-dev libclang-15-dev libclc-15-dev libllvmspirvlib-15-dev
+          # Newer meson/ninja than bookworm's distro packages.
+          pip install --break-system-packages meson ninja mako packaging PyYAML
+
+      - name: Install X11 and Wayland WSI dependencies (headed)
+        if: matrix.wsi.is_headed
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxshmfence-dev \
+            libxrandr-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev \
+            libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-keysyms1-dev \
+            libwayland-dev wayland-protocols
+          # Note: bookworm ships wayland-protocols 1.31 while Mesa 27.0-devel
+          # requires >= 1.50; Meson automatically falls back to subprojects/wayland-protocols.wrap.
+
+      - name: Install Rust (>= 1.85) and bindgen from bundle
+        if: matrix.compiler.panfrost_rust
+        run: |
+          curl -fsSL "$RUSTC_BINDGEN_URL" -o /tmp/rustc-bindgen.tar.xz
+          tar -xf /tmp/rustc-bindgen.tar.xz -C /tmp
+          mkdir -p /tmp/rustc
+          tar -xf /tmp/rustc-1.85.1-x86_64.tar.xz -C /tmp/rustc
+          export PATH="/tmp/rustc/bin:$PATH"
+          echo "/tmp/rustc/bin" >> "$GITHUB_PATH"
+          install -m 0755 /tmp/bindgen /usr/local/bin/bindgen
+          rustc --version
+          cargo --version
+          bindgen --version
+
+      - name: Fetch prebuilt SPIRV-Tools 2024.1 from bundle
+        run: |
+          tar -xf predownloaded/spirv-tools.tar.xz -C /tmp
+          dpkg -i --force-overwrite /tmp/debs/spirv-tools-2024_2024.1_amd64.deb
+          pkg-config --modversion SPIRV-Tools
+
+      - name: Configure
+        env:
+          LLVM_CONFIG: /usr/bin/llvm-config-15
+        run: |
+          meson setup build . \
+            -Dbuildtype=release \
+            -Dplatforms=${{ matrix.wsi.platforms }} \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=panfrost \
+            -Dprecomp-compiler=enabled \
+            -Dpanfrost-rust=${{ matrix.compiler.panfrost_rust }} \
+            -Dllvm=enabled \
+            -Dmesa-clc-bundle-headers=enabled
+
+      - name: Build libvulkan_panfrost.so and ICD manifests
+        run: |
+          ninja -C build \
+            src/panfrost/vulkan/libvulkan_panfrost.so \
+            src/panfrost/vulkan/panfrost_icd.x86_64.json \
+            src/panfrost/vulkan/panfrost_devenv_icd.x86_64.json \
+            src/panfrost/clc/panfrost_vk_compile
+
+      - name: Smoke test ICD symbols and Vulkan loader
+        run: |
+          ICD_SO="build/src/panfrost/vulkan/libvulkan_panfrost.so"
+          DEV_JSON="build/src/panfrost/vulkan/panfrost_devenv_icd.x86_64.json"
+          test -f "$ICD_SO"
+          test -f "$DEV_JSON"
+          python3 bin/symbols-check.py \
+            --lib "$ICD_SO" \
+            --symbols-file src/vulkan/vulkan-icd-symbols.txt
+          nm -D "$ICD_SO" | grep -q vk_icdGetInstanceProcAddr
+          nm -D "$ICD_SO" | grep -q vk_icdNegotiateLoaderICDInterfaceVersion
+          ldd "$ICD_SO"
+          ./build/src/panfrost/clc/panfrost_vk_compile --arch 11 comp_rep_minimal.spv /tmp/comp_rep.bin
+          test -s /tmp/comp_rep.bin
+
+      - name: Stage artifacts
+        if: always()
+        run: |
+          mkdir -p stage
+          cp build/src/panfrost/vulkan/libvulkan_panfrost.so stage/
+          cp build/src/panfrost/vulkan/panfrost_icd.x86_64.json stage/
+          cp build/src/panfrost/vulkan/panfrost_devenv_icd.x86_64.json stage/
+          cp build/src/panfrost/clc/panfrost_vk_compile stage/
+          ls -lh stage
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panfrost-vulkan-icd-bookworm-${{ matrix.wsi.name }}-${{ matrix.compiler.name }}
+          path: stage/
+          retention-days: 5
+
+  release:
+    name: Publish release
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Prepare release metadata
+        id: rel
+        run: |
+          DATE="$(date -u +%Y%m%d)"
+          COMMIT="$(echo "$GITHUB_SHA" | cut -c1-7)"
+          EPOCH="$(date -u +%s)"
+          TAG="panfrost-vulkan-icd-bookworm-${DATE}-${COMMIT}-${EPOCH}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Package variant tarballs
+        run: |
+          mkdir -p out
+          for d in dist/panfrost-vulkan-icd-bookworm-*/; do
+            variant="$(basename "$d")"
+            tar -cJf "out/${variant}.tar.xz" -C "$d" .
+          done
+          ls -lh out
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: Bookworm libvulkan_panfrost.so ${{ steps.rel.outputs.date }} (${{ steps.rel.outputs.commit }})
+          body: |
+            Automated x86-64 Panfrost Vulkan ICD build (Debian bookworm) for ${{ steps.rel.outputs.commit }}.
+
+            Matrix variants:
+            - `headless-stable` (`-Dplatforms= -Dpanfrost-rust=false`)
+            - `headless-kraid` (`-Dplatforms= -Dpanfrost-rust=true`)
+            - `headed-stable` (`-Dplatforms=x11,wayland -Dpanfrost-rust=false`)
+            - `headed-kraid` (`-Dplatforms=x11,wayland -Dpanfrost-rust=true`)
+          files: out/panfrost-vulkan-icd-bookworm-*.tar.xz
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
