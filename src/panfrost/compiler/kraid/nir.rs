@@ -2875,6 +2875,15 @@ impl<'a> ShaderFromNir<'a> {
                 }
                 // TODO: update ShaderInfo to keep track of the highest push constant
             }
+            nir_intrinsic_ro_to_rw_poly => {
+                // On Panfrost, PAN_SHADER_OOB_ADDRESS (bit 63 set) already
+                // returns 0 on reads and discards writes, so no address
+                // remapping is needed.
+                assert_eq!(intrin.def.bit_size, 64);
+                assert_eq!(intrin.def.num_components, 1);
+                let addr = self.get_src_ssa(&srcs[0]);
+                self.set_ssa(&intrin.def, addr.to_vec());
+            }
             _ => panic!(
                 "Unsupported intrinsic instruction: {}",
                 intrin.info().name()
